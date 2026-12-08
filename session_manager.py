@@ -589,7 +589,6 @@ class PortfolioReconciliationEngine:
                         f"broker={broker_qty} delta={delta:+d} - overriding local ledger"
                     )
                     ticker_state["held_quantity"] = broker_qty
-                    ticker_state["in_position"] = broker_qty > 0
                     if (
                         ticker_state.get("pending_order")
                         and delta > 0
@@ -615,8 +614,17 @@ class PortfolioReconciliationEngine:
                         ticker_state["dynamic_stop_distance"] = None
                         ticker_state["trigger_floor"] = None
                         ticker_state["session_low"] = None
-                    elif broker_qty > 0 and not ticker_state.get("in_position"):
-                        ticker_state["in_position"] = True
+
+                # Qty can match while in_position drifted False (e.g. after a
+                # rejected exit). Always align the flag to broker inventory.
+                expected_in_position = broker_qty > 0
+                if bool(ticker_state.get("in_position")) != expected_in_position:
+                    print(
+                        f"[RECONCILE/FLAG] {ticker} in_position "
+                        f"{bool(ticker_state.get('in_position'))} -> "
+                        f"{expected_in_position} (broker_qty={broker_qty})"
+                    )
+                ticker_state["in_position"] = expected_in_position
 
             if mismatches:
                 print(

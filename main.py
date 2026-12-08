@@ -665,27 +665,48 @@ class KISApiClient:
         raise RuntimeError(f"{error_prefix}: unknown error")
 
     def get_hashkey(self, body: dict[str, Any]) -> str:
+        """Issue a KIS hashkey; retry transient HTTP 5xx (common on VTS)."""
         url = f"{BASE_URL}{HASHKEY_PATH}"
         token = self.get_access_token()
-        response = kis_request(
-            "POST",
-            url,
-            label="hashkey",
-            headers={
-                "content-type": "application/json; charset=utf-8",
-                "authorization": f"Bearer {token}",
-                "appkey": APP_KEY,
-                "appsecret": APP_SECRET,
-            },
-            json=body,
-            timeout=KIS_REQUEST_TIMEOUT_SECONDS,
-        )
-        response.raise_for_status()
-        payload = response.json()
-        hashkey = payload.get("HASH")
-        if not hashkey:
-            raise RuntimeError(f"Hashkey issuance failed: {payload}")
-        return hashkey
+        headers = {
+            "content-type": "application/json; charset=utf-8",
+            "authorization": f"Bearer {token}",
+            "appkey": APP_KEY,
+            "appsecret": APP_SECRET,
+        }
+        last_error: BaseException | None = None
+        for attempt in range(KIS_ORDER_MAX_RETRIES):
+            try:
+                response = kis_request(
+                    "POST",
+                    url,
+                    label="hashkey",
+                    headers=headers,
+                    json=body,
+                    timeout=KIS_REQUEST_TIMEOUT_SECONDS,
+                )
+                response.raise_for_status()
+                payload = response.json()
+                hashkey = payload.get("HASH")
+                if not hashkey:
+                    raise RuntimeError(f"Hashkey issuance failed: {payload}")
+                return hashkey
+            except (RuntimeError, requests.RequestException) as exc:
+                last_error = exc
+                if (
+                    not is_retryable_request_error(exc)
+                    and "500 Server Error" not in str(exc)
+                ) or attempt >= KIS_ORDER_MAX_RETRIES - 1:
+                    raise
+                wait_seconds = KIS_ORDER_RETRY_BACKOFF_SECONDS * (2**attempt)
+                print(
+                    f"[KIS/RETRY] hashkey attempt {attempt + 2}/"
+                    f"{KIS_ORDER_MAX_RETRIES} in {wait_seconds:.1f}s — {exc}"
+                )
+                time.sleep(wait_seconds)
+        if last_error is not None:
+            raise last_error
+        raise RuntimeError("Hashkey issuance failed: unknown error")
 
     def _fetch_daily_price_batch(
         self,

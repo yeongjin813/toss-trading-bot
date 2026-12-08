@@ -1270,10 +1270,7 @@ class LiveSignalEngine:
         Uses the running session_low for the active daily bar, not only the
         static EOD low stored in the historical dataframe row.
         """
-        if not state.in_position or state.pending_order:
-            return None
-
-        if not self._has_active_position(state):
+        if state.pending_order or not self._has_active_position(state):
             return None
 
         working = PositionState.from_dict(state.to_dict())
@@ -1685,8 +1682,9 @@ class LiveSignalEngine:
         runtime.current_atr = position_state.current_atr
         runtime.dynamic_stop_distance = position_state.dynamic_stop_distance
         runtime.trigger_floor = position_state.trigger_floor
-        if runtime.held_quantity <= 0:
-            runtime.in_position = False
+        # Keep flag consistent with inventory so exits/stops still evaluate
+        # after a rejected order left in_position=False with shares held.
+        runtime.in_position = int(runtime.held_quantity or 0) > 0
 
         today = BarSnapshot.from_row(enriched.iloc[-1])
         yesterday = BarSnapshot.from_row(enriched.iloc[-2])

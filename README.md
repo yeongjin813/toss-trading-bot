@@ -38,30 +38,39 @@ This is **experimental infrastructure**. Backtest and VTS results do **not** gua
 
 ---
 
-## Return from leave (2026-09) and paper sample (through 2026-10-16)
+## Status (2026-12-08 return)
 
-Production strategy stayed **frozen** (Legacy 70% + Top4 30%). Ops changes only:
+Production strategy stays **frozen** (Legacy 70% + Top4 30%, `$100k` VTS). Ops/fixes only — no alpha retune.
 
-| Topic | What changed |
-|--------|----------------|
-| Latch | All anomaly counters alert only. Buys are not auto-blocked unless `SAFETY_LATCH_BLOCK_BUYS=true` |
-| VTS equity MTM | When broker USD cash is 0, equity = `CAPITAL_AT_RISK + unrealized PnL` |
-| Mock account | Re-enrolled `50206476-01` after the ~90-day reset; runtime state clean-slated on 2026-09-19 |
-| Backups | Daily backup cron installer |
+| Check | Value |
+|--------|--------|
+| Bot | `toss-bot` active · pause off · dry-run off |
+| Latch | alert-only (`SAFETY_LATCH_BLOCK_BUYS` default false) — buys not blocked |
+| Reported equity (2026-12-07) | **$100,764.76** (+0.76% vs $100k) · peak **$102,097** (11-04) |
+| Broker holdings | KO×1 · LLY×6 · cash ~$91.3k |
 
-**Paper fills after the reset (realized vs entry):**
+### What broke trading (and what fixed it)
 
-| Ticker | Qty | Entry | Exit | PnL |
-|--------|-----|-------|------|-----|
-| AMD | 12 | 585.38 | 601.62 (09-30) | +194.88 |
-| META | 5 | 700.17 | 714.52 (09-28) | +71.75 |
-| JNJ | 28 | 268.82 / 270.78 | 269.91 (09-29) | +28.56 |
-| V | 20 | 369.14 | 367.27 (09-25) | -37.40 |
-| KO | 86 | 88.06 / 88.03 | 86.61 (09-29) | -124.67 |
-| AAPL | 19 | 338.89 | 330.49 (09-29) | -159.60 |
-| **Total** | | | | **about -26** |
+| Problem | Symptom | Fix |
+|---------|---------|-----|
+| Hard safety latch | 2026-09-28 → 10-18: no new buys | Alert-only default; block buys only if `SAFETY_LATCH_BLOCK_BUYS=true` |
+| Equity pinned at $100k | VTS `broker_cash_usd=0` ignored MTM | Equity = `CAPITAL_AT_RISK + unrealized` when cash is 0 |
+| Mock ~90-day reset | `INVALID_CHECK_ACNO` | Re-enroll `50206476-01` + keys; clean-slate state |
+| Telegram name hijack | Casino spam `first_name` | Token rotate + `setMyName` |
+| `in_position` drift | Qty matched broker but `in_position=False` → exits/stops skipped (e.g. LLY) | Reconcile always aligns flag to broker qty; engine coerces on load |
+| VTS hashkey HTTP 500 | Order reject / thin retries on hashkey | Hashkey path retries transient 5xx |
 
-Reported equity peaked at **$100,331.78** on 2026-09-24 and was **$100,000** cash again by 2026-09-30. A holdings mismatch on 2026-09-28 engaged the old buy latch; exits still ran through 09-30. That latch was cleared on 2026-10-18 and buy-blocking is now opt-in. One week of fills is not evidence for a strategy change. Config C remainder stays on the roadmap.
+### Paper sample timeline
+
+| Window | Result |
+|--------|--------|
+| 09-21 → 09-30 | Six round-trips, realized ~**-$26**, peak ~$100,332, then cash |
+| 09-28 → 10-18 | Old buy latch → flat $100k (observation blocked, not strategy alpha) |
+| 10-19 → 12-07 | Trading resumed after fixes · low $99,733 · high $102,097 · last $100,765 |
+
+**09-21 → 09-30 realized (vs entry):** AMD +194.88 · META +71.75 · JNJ +28.56 · V -37.40 · KO -124.67 · AAPL -159.60 · **total ~-$26**.
+
+Residual noise (does **not** block buys): occasional VTS delay `90020000` / `eod_missing` alerts; Top3 `ACCEPTED` without `FILLED` log rows — use `equity_history` as the scoreboard. Strategy change still not justified on this sample. Config C remainder stays roadmap-only / shadow.
 
 ---
 
