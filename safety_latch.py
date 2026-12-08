@@ -1,8 +1,9 @@
 """
 Automatic safety latch — records repeated operational anomalies.
 
-Paper/project default: alerts only. New BUYs stay allowed so VTS results
-remain observable. Set SAFETY_LATCH_BLOCK_BUYS=true to restore buy blocking.
+Paper/VTS: alerts only. New BUYs are never auto-blocked by this latch so
+results stay observable (even if SAFETY_LATCH_BLOCK_BUYS=true by mistake).
+Live capital may opt in with KIS_ENVIRONMENT=live and SAFETY_LATCH_BLOCK_BUYS=true.
 
 Does not auto-liquidate. Persists to safety_latch.json (runtime file, not .env).
 """
@@ -24,10 +25,25 @@ LATCH_COUNTERS = (
     "telegram_failure",
 )
 
-def buy_block_enabled() -> bool:
-    """Buy blocking is opt-in. Default is alert-only for paper trading."""
-    raw = os.getenv("SAFETY_LATCH_BLOCK_BUYS", "false").strip().lower()
+
+def _env_flag(name: str, default: str = "false") -> bool:
+    raw = os.getenv(name, default).strip().lower()
     return raw in {"1", "true", "yes", "on"}
+
+
+def buy_block_enabled() -> bool:
+    """
+    True only for live capital with explicit opt-in.
+
+    VTS / dry-run hard-disable buy blocking so paper trading cannot freeze
+    again from latch misfires (Sep–Oct 2026 failure mode).
+    """
+    if _env_flag("KIS_DRY_RUN", "false"):
+        return False
+    env = os.getenv("KIS_ENVIRONMENT", "vts").strip().lower()
+    if env != "live":
+        return False
+    return _env_flag("SAFETY_LATCH_BLOCK_BUYS", "false")
 
 
 def _utc_now_iso() -> str:

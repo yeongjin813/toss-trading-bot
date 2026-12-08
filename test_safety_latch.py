@@ -4,13 +4,35 @@ from __future__ import annotations
 
 import pytest
 
-from safety_latch import SafetyLatchState, auto_buy_block_reason, update_from_issue_flags
+from safety_latch import (
+    SafetyLatchState,
+    auto_buy_block_reason,
+    buy_block_enabled,
+    update_from_issue_flags,
+)
+
+
+def test_vts_ignores_block_buys_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Paper/VTS must never re-freeze buys via latch, even if env is wrong."""
+    monkeypatch.setenv("KIS_ENVIRONMENT", "vts")
+    monkeypatch.setenv("KIS_DRY_RUN", "false")
+    monkeypatch.setenv("SAFETY_LATCH_BLOCK_BUYS", "true")
+    assert buy_block_enabled() is False
+    assert auto_buy_block_reason() is None
+
+
+def test_live_can_opt_in_buy_block(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("KIS_ENVIRONMENT", "live")
+    monkeypatch.setenv("KIS_DRY_RUN", "false")
+    monkeypatch.setenv("SAFETY_LATCH_BLOCK_BUYS", "true")
+    assert buy_block_enabled() is True
 
 
 def test_three_mismatches_alert_without_blocking(
     tmp_path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Paper default: mismatch is visible, but new buys stay allowed."""
+    monkeypatch.setenv("KIS_ENVIRONMENT", "vts")
     monkeypatch.setenv("SAFETY_LATCH_FILE", str(tmp_path / "safety_latch.json"))
     monkeypatch.setenv("SAFETY_LATCH_MISMATCH_COUNT", "3")
     monkeypatch.delenv("SAFETY_LATCH_BLOCK_BUYS", raising=False)

@@ -30,7 +30,7 @@ This is **experimental infrastructure**. Backtest and VTS results do **not** gua
 - **Fill verification** before mutating `trading_state.json` (`OrderFillMonitor`)
 - Telegram trade, system, and EOD reports
 - Kill switches: `TRADING_PAUSED`, `ALLOW_NEW_BUYS`, `EMERGENCY_LIQUIDATE` (+ confirm phrase)
-- **Safety latch**: anomalies are counted and Telegram-alerted. Paper default does **not** block buys (`SAFETY_LATCH_BLOCK_BUYS=false`). Set `true` before live capital.
+- **Safety latch**: anomalies are counted and Telegram-alerted. **VTS/dry-run hard-disables buy blocking** (cannot re-freeze paper trading). Live only: `KIS_ENVIRONMENT=live` + `SAFETY_LATCH_BLOCK_BUYS=true`.
 - **Heartbeat** + stale-loop detection (`heartbeat.json`, `scripts/ec2_healthcheck.py`)
 - Daily local backup script (`scripts/daily_backup.py`) + optional EC2 cron (`deploy/install-daily-backup-cron.sh`)
 - Live vs Top3 shadow summary (`scripts/compare_live_shadow.py`)
@@ -45,7 +45,7 @@ Production strategy stays **frozen** (Legacy 70% + Top4 30%, `$100k` VTS). Ops/f
 | Check | Value |
 |--------|--------|
 | Bot | `toss-bot` active · pause off · dry-run off |
-| Latch | alert-only (`SAFETY_LATCH_BLOCK_BUYS` default false) — buys not blocked |
+| Latch | VTS hard alert-only — buys cannot be latch-blocked |
 | Reported equity (2026-12-07) | **$100,764.76** (+0.76% vs $100k) · peak **$102,097** (11-04) |
 | Broker holdings | KO×1 · LLY×6 · cash ~$91.3k |
 
@@ -53,7 +53,7 @@ Production strategy stays **frozen** (Legacy 70% + Top4 30%, `$100k` VTS). Ops/f
 
 | Problem | Symptom | Fix |
 |---------|---------|-----|
-| Hard safety latch | 2026-09-28 → 10-18: no new buys | Alert-only default; block buys only if `SAFETY_LATCH_BLOCK_BUYS=true` |
+| Hard safety latch | 2026-09-28 → 10-18: no new buys | VTS hard alert-only; buy-block only possible on live + explicit opt-in |
 | Equity pinned at $100k | VTS `broker_cash_usd=0` ignored MTM | Equity = `CAPITAL_AT_RISK + unrealized` when cash is 0 |
 | Mock ~90-day reset | `INVALID_CHECK_ACNO` | Re-enroll `50206476-01` + keys; clean-slate state |
 | Telegram name hijack | Casino spam `first_name` | Token rotate + `setMyName` |

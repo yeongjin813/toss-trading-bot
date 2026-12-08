@@ -19,6 +19,7 @@ High-level release notes. Strategy research detail: [RESEARCH_LOG.md](RESEARCH_L
 | **Reconcile** | Always align `in_position` to broker qty even when local qty already matches (heals stuck exits after rejected sells) |
 | **Engine** | Coerce `in_position` from `held_quantity` on load; ATR intraday path uses active-position helper |
 | **Hashkey** | Retry transient HTTP 5xx on hashkey issuance (VTS flakiness) |
+| **Latch lock** | VTS/dry-run **cannot** buy-block via safety latch (live + opt-in only) |
 | **VTS sample** | Post-fix equity through 2026-12-07: last **$100,764.76**, peak **$102,097** (11-04) |
 
 ---
