@@ -12,6 +12,18 @@ High-level release notes. Strategy research detail: [RESEARCH_LOG.md](RESEARCH_L
 
 ---
 
+## 2026-12 (order lifecycle hardening — ops only, strategy unchanged)
+
+| Area | Change |
+|------|--------|
+| **Scale-in lock** | Fill monitor + reconcile now resolve `SCALE_IN_BUY` orders. Previously a filled scale-in left `pending_order=True` forever, suppressing that ticker's stops and exits |
+| **Duplicate submits** | Read-timeout / 5xx on order POST no longer blind-retries: checks broker open orders first; retry queue also skips when broker qty already moved since the failed submit |
+| **Reconcile gate** | Failed broker reconcile blocks new BUYs until a reconcile succeeds (exits allowed). `BLOCK_BUYS_ON_RECONCILE_FAILURE=false` to disable |
+| **Emergency liquidation** | Cancels working BUYs first, skips tickers with a working SELL, tracks each SELL as a pending order, reports flat/not-flat from broker holdings (alerts on status change) |
+| **Top3 / trim orders** | Registered as pending orders (fill-confirmed), skipped when the ticker already has a working order |
+
+---
+
 ## 2026-12 (return check + position-flag heal)
 
 | Area | Change |

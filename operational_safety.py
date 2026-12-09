@@ -22,6 +22,33 @@ def _env_flag(name: str, default: str = "false") -> bool:
     return os.getenv(name, default).strip().lower() in _CONFIRM_FLAGS
 
 
+# None = no reconcile attempted in this process (scripts/tests); False = last
+# broker sync failed, so holdings are cached guesses and new BUYs must wait.
+_reconcile_ok: bool | None = None
+_reconcile_error: str | None = None
+
+
+def record_reconcile_result(ok: bool, error: str | None = None) -> None:
+    global _reconcile_ok, _reconcile_error
+    _reconcile_ok = ok
+    _reconcile_error = None if ok else (error or "unknown error")
+
+
+def last_reconcile_failed() -> bool:
+    return _reconcile_ok is False
+
+
+def reconcile_buy_block_reason() -> str | None:
+    if _reconcile_ok is not False:
+        return None
+    if not _env_flag("BLOCK_BUYS_ON_RECONCILE_FAILURE", "true"):
+        return None
+    return (
+        f"broker reconciliation failed ({_reconcile_error}) — new BUY blocked "
+        "until a reconcile succeeds (exits still allowed)"
+    )
+
+
 @dataclass(frozen=True)
 class KillSwitchSettings:
     trading_paused: bool
@@ -81,6 +108,8 @@ def describe_active_switches(settings: KillSwitchSettings | None = None) -> list
     latch_reason = auto_buy_block_reason()
     if latch_reason:
         active.append("SAFETY_LATCH(auto_block_buys)")
+    if reconcile_buy_block_reason():
+        active.append("RECONCILE_FAILED(block_buys)")
     return active
 
 
@@ -115,6 +144,10 @@ def check_order_placement_allowed(
     latch_block = auto_buy_block_reason()
     if normalized == "BUY" and latch_block:
         return latch_block
+
+    reconcile_block = reconcile_buy_block_reason() if normalized == "BUY" else None
+    if reconcile_block:
+        return reconcile_block
 
     if normalized == "BUY" and not settings.allow_new_buys:
         return "ALLOW_NEW_BUYS=false — new BUY orders blocked (risk exits still allowed)"

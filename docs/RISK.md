@@ -21,6 +21,8 @@ Mitigation: `USE_EOD_ATR_STOPS=true` for closer stop parity; `SLIPPAGE_BPS=5` an
 - **Mitigated:** `PortfolioReconciliationEngine` (KIS `VTRP6504R`, ccnl fallback)
 - **Residual:** Race during pending orders; manual trades outside bot
 - **Response:** `[RECONCILE/MISMATCH]` logs and a one-time alert. Paper default does not block buys; set `SAFETY_LATCH_BLOCK_BUYS=true` to block. See [MILITARY_RUNBOOK.md](MILITARY_RUNBOOK.md).
+- **Reconcile failure:** if the broker sync itself fails (API error), new BUYs pause until the next successful reconcile (retried every 15 min in RTH); exits continue. Self-clearing, all environments. Disable with `BLOCK_BUYS_ON_RECONCILE_FAILURE=false`.
+- **Lost order responses:** a timeout/5xx after an order POST is treated as "may have landed" — the bot looks for the order at the broker instead of re-posting, and queued retries skip if broker qty already moved.
 
 ### Capital and sizing
 
@@ -34,7 +36,7 @@ Mitigation: `USE_EOD_ATR_STOPS=true` for closer stop parity; `SLIPPAGE_BPS=5` an
 |---------|---------|
 | `TRADING_PAUSED` | Block all orders |
 | `ALLOW_NEW_BUYS=false` | Block new longs; allow exits |
-| `EMERGENCY_LIQUIDATE` + confirm phrase | Flatten all (VTS test first) |
+| `EMERGENCY_LIQUIDATE` + confirm phrase | Flatten all (VTS test first). Cancels working BUYs, fill-tracks each SELL, repeats each cycle until broker shows flat |
 | `safety_latch.json` | Auto-block BUYs after repeated anomalies |
 | `heartbeat.json` + healthcheck cron | Detect stale loop / API / pending orders |
 | `scripts/daily_backup.py` | Local backup (copy offsite weekly) |

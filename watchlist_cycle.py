@@ -21,7 +21,12 @@ from analytics import (
     is_us_regular_market_hours,
 )
 from deployment_config import DeploymentConfig
-from execution_engine import OrderFillMonitor, TradeLogWriter, extract_order_odno
+from execution_engine import (
+    OrderFillMonitor,
+    TradeLogWriter,
+    clear_open_order,
+    extract_order_odno,
+)
 from market_data_cache import MarketDataCache
 from momentum_ranker import MomentumRankSettings, build_cycle_tickers, rebalance_active_tickers
 from overdeployment_trim import format_trim_plan_text, plan_overdeployment_trims
@@ -79,6 +84,60 @@ class WatchlistCycleDeps:
     telegram_enabled: BoolFn
     run_telegram: TelegramFn
     send_system_alert: Callable[..., Any]
+    register_accepted_order: Callable[..., None] | None = None
+
+
+_SELL_SIDES = frozenset({"SELL", "DYNAMIC_ATR_SELL", "PARTIAL_SELL"})
+
+
+def _held_qty(states: dict[str, Any], ticker: str) -> int:
+    payload = states.get(ticker, {})
+    return int(payload.get("held_quantity", 0) or 0) if isinstance(payload, dict) else 0
+
+
+def _has_pending_order(states: dict[str, Any], ticker: str) -> bool:
+    payload = states.get(ticker, {})
+    return isinstance(payload, dict) and bool(
+        payload.get("pending_order") or payload.get("open_order_id")
+    )
+
+
+def _record_accepted(
+    deps: WatchlistCycleDeps,
+    states: dict[str, Any],
+    ledger: PortfolioLedger,
+    *,
+    ticker: str,
+    signal: str,
+    qty: int,
+    reference_price: float,
+    payload: dict[str, Any],
+    tag: str,
+) -> None:
+    """Register a live order as pending so fills, not acceptance, mutate holdings."""
+    if deps.register_accepted_order is not None and not payload.get("dry_run"):
+        deps.register_accepted_order(
+            ticker=ticker,
+            signal=signal,
+            qty=qty,
+            reference_price=reference_price,
+            payload=payload,
+            states=states,
+            ledger=ledger,
+            reason_prefix=f"{tag} ",
+        )
+        return
+    deps.trade_log.append(
+        ticker=ticker,
+        signal=signal,
+        qty=qty,
+        order_price=reference_price,
+        fill_price=None,
+        status="ACCEPTED",
+        reason=f"{tag} odno={extract_order_odno(payload) or ''}",
+        cash_after=ledger.available_cash_usd,
+        held_qty=_held_qty(states, ticker),
+    )
 
 
 def run_overdeployment_trim_if_needed(
@@ -133,29 +192,30 @@ def run_overdeployment_trim_if_needed(
 
     submitted: list[TrimOrder] = []
     for order in trims:
+        if _has_pending_order(states, order.ticker):
+            print(f"[TRIM] {order.ticker} has a working order — trim deferred")
+            continue
+        signal = "PARTIAL_SELL" if order.shares < _held_qty(states, order.ticker) else "SELL"
         try:
             payload = deps.execute_broker_order(
                 client,
                 order.ticker,
-                "SELL",
+                signal,
                 order.shares,
                 order.reference_price,
             )
             if payload.get("skipped"):
                 continue
-            odno = extract_order_odno(payload) or ""
-            deps.trade_log.append(
+            _record_accepted(
+                deps,
+                states,
+                ledger,
                 ticker=order.ticker,
-                signal="SELL",
+                signal=signal,
                 qty=order.shares,
-                order_price=order.reference_price,
-                fill_price=None,
-                status="ACCEPTED",
-                reason=f"overdeploy_trim odno={odno}",
-                cash_after=ledger.available_cash_usd,
-                held_qty=int(
-                    states.get(order.ticker, {}).get("held_quantity", 0) or 0
-                ),
+                reference_price=order.reference_price,
+                payload=payload,
+                tag="overdeploy_trim",
             )
             submitted.append(order)
         except Exception as exc:
@@ -236,6 +296,14 @@ def run_top3_shadow_cycle(
         top3_cash = ledger.available_cash_usd * deps.deployment.top3_capital_fraction()
         for order in orders:
             side = "BUY" if order.side == "BUY" else "SELL"
+            if _has_pending_order(states, order.ticker):
+                print(f"[TOP3/GATE] {order.ticker} {side} skipped — order already working")
+                continue
+            held_before = _held_qty(states, order.ticker)
+            if side == "BUY":
+                signal = "SCALE_IN_BUY" if held_before > 0 else "BUY"
+            else:
+                signal = "PARTIAL_SELL" if order.shares < held_before else "SELL"
             if side == "BUY":
                 est_cost = order.shares * order.reference_price
                 if top3_cash <= 0 or est_cost > top3_cash * 1.01:
@@ -263,31 +331,31 @@ def run_top3_shadow_cycle(
                 payload = deps.execute_broker_order(
                     client,
                     order.ticker,
-                    side,
+                    signal,
                     order.shares,
                     order.reference_price,
                 )
-                odno = extract_order_odno(payload) or ""
+                if payload.get("skipped"):
+                    print(f"[TOP3/GATE] {order.ticker} {side} skipped — {payload.get('reason')}")
+                    continue
                 if side == "BUY":
                     claim_ownership(states, order.ticker, "top3")
-                elif side == "SELL":
-                    held = int(
-                        states.get(order.ticker, {}).get("held_quantity", 0) or 0
-                    )
-                    if held <= order.shares:
-                        release_ownership(states, order.ticker)
-                deps.trade_log.append(
+                elif held_before <= order.shares and (
+                    payload.get("dry_run") or deps.register_accepted_order is None
+                ):
+                    # Untracked orders never reduce held_quantity, so reconcile
+                    # would not release ownership on its own.
+                    release_ownership(states, order.ticker)
+                _record_accepted(
+                    deps,
+                    states,
+                    ledger,
                     ticker=order.ticker,
-                    signal=side,
+                    signal=signal,
                     qty=order.shares,
-                    order_price=order.reference_price,
-                    fill_price=None,
-                    status="ACCEPTED",
-                    reason=f"top3 odno={odno}",
-                    cash_after=ledger.available_cash_usd,
-                    held_qty=int(
-                        states.get(order.ticker, {}).get("held_quantity", 0) or 0
-                    ),
+                    reference_price=order.reference_price,
+                    payload=payload,
+                    tag="top3",
                 )
             except Exception as exc:
                 logger.error(
@@ -344,6 +412,7 @@ def run_emergency_liquidation_if_needed(
     """
     settings = kill_switch_settings_from_env()
     if not settings.emergency_liquidate:
+        states.get("_portfolio", {}).pop("emergency_last_status", None)
         if settings.emergency_liquidate_requested:
             print(
                 "[EMERGENCY] EMERGENCY_LIQUIDATE=true but confirm phrase missing — "
@@ -351,25 +420,47 @@ def run_emergency_liquidation_if_needed(
             )
         return states, ledger, False
 
+    portfolio = states.setdefault("_portfolio", {})
     holdings = collect_open_holdings(states, deps.watchlist)
     if not holdings:
         print("[EMERGENCY] EMERGENCY_LIQUIDATE active — no open holdings")
+        _emergency_status_alert(
+            deps, portfolio, "INFO", "EMERGENCY_LIQUIDATE: account flat (broker-confirmed)"
+        )
         return states, ledger, True
 
-    prices = deps.watchlist_mark_prices(cache, deps.watchlist)
     print()
     print("!" * 88)
     print("EMERGENCY LIQUIDATION — closing all open positions".center(88))
     print("!" * 88)
-    deps.dispatch_system_alert(
-        "CRITICAL",
-        f"EMERGENCY_LIQUIDATE active — submitting SELL for {len(holdings)} holding(s)",
+
+    # Resolve fills first so working orders reflect broker state before acting.
+    deps.fill_monitor.resolve_all_pending(
+        client,
+        states,
+        deps.watchlist,
+        LiveSignalEngine,
+        cash_after=ledger.available_cash_usd,
     )
+    prices = deps.watchlist_mark_prices(cache, deps.watchlist)
+    issues: list[str] = []
 
     for ticker, qty in holdings:
+        engine = LiveSignalEngine(ticker)
+        runtime = engine.load_state(states.get(ticker, {}))
+        if runtime.pending_order or runtime.open_order_id:
+            open_side = (runtime.open_order_side or "").upper()
+            if open_side in _SELL_SIDES:
+                print(f"[EMERGENCY] {ticker} SELL already working odno={runtime.open_order_id}")
+                issues.append(f"{ticker}: SELL working")
+                continue
+            if not _cancel_working_buy(client, deps, states, ledger, engine, runtime, ticker):
+                issues.append(f"{ticker}: open BUY cancel failed")
+                continue
         price = prices.get(ticker)
         if price is None or price <= 0:
             print(f"[EMERGENCY] {ticker} SELL skipped — no mark price")
+            issues.append(f"{ticker}: no mark price")
             continue
         block = check_order_placement_allowed(
             "SELL",
@@ -378,6 +469,7 @@ def run_emergency_liquidation_if_needed(
         )
         if block:
             print(f"[EMERGENCY] {ticker} SELL blocked — {block}")
+            issues.append(f"{ticker}: blocked")
             continue
         try:
             payload = deps.execute_broker_order(
@@ -390,23 +482,23 @@ def run_emergency_liquidation_if_needed(
             )
             if payload.get("skipped"):
                 print(f"[EMERGENCY] {ticker} SELL skipped by broker gate")
+                issues.append(f"{ticker}: skipped by gate")
                 continue
-            odno = extract_order_odno(payload) or ""
-            release_ownership(states, ticker)
-            deps.trade_log.append(
+            _record_accepted(
+                deps,
+                states,
+                ledger,
                 ticker=ticker,
                 signal="SELL",
                 qty=qty,
-                order_price=price,
-                fill_price=None,
-                status="ACCEPTED",
-                reason=f"emergency_liquidate odno={odno}",
-                cash_after=ledger.available_cash_usd,
-                held_qty=0,
+                reference_price=price,
+                payload=payload,
+                tag="emergency_liquidate",
             )
-            print(f"[EMERGENCY] SELL {qty} {ticker} @ {price:.2f} odno={odno}")
+            print(f"[EMERGENCY] SELL {qty} {ticker} @ {price:.2f} submitted — awaiting fill")
         except Exception as exc:
             logger.error("[EMERGENCY] %s SELL failed: %s", ticker, exc, exc_info=True)
+            issues.append(f"{ticker}: SELL failed ({exc})")
 
     states, ledger = deps.run_session_reconciliation(
         client, states, force=True, cache=cache
@@ -420,9 +512,78 @@ def run_emergency_liquidation_if_needed(
         cash_after=ledger.available_cash_usd,
     )
     save_persisted_states(states)
+
+    remaining = collect_open_holdings(states, deps.watchlist)
+    if remaining:
+        held = ", ".join(f"{t}={q}" for t, q in remaining)
+        detail = f"; issues: {'; '.join(issues)}" if issues else ""
+        print(f"[EMERGENCY] NOT FLAT — still held: {held}{detail}")
+        _emergency_status_alert(
+            deps,
+            portfolio,
+            "CRITICAL",
+            f"EMERGENCY_LIQUIDATE in progress — still held: {held}{detail}",
+        )
+    else:
+        print("[EMERGENCY] Account flat (broker-confirmed)")
+        _emergency_status_alert(
+            deps, portfolio, "INFO", "EMERGENCY_LIQUIDATE: account flat (broker-confirmed)"
+        )
+    save_persisted_states(states)
     print("[EMERGENCY] Liquidation pass complete — normal trading suppressed this cycle")
     print("!" * 88)
     return states, ledger, True
+
+
+def _emergency_status_alert(
+    deps: WatchlistCycleDeps,
+    portfolio: dict[str, Any],
+    level: str,
+    message: str,
+) -> None:
+    """Alert only when the liquidation status text changes (cycles run every ~60s)."""
+    if portfolio.get("emergency_last_status") == message:
+        return
+    portfolio["emergency_last_status"] = message
+    deps.dispatch_system_alert(level, message)
+
+
+def _cancel_working_buy(
+    client: Any,
+    deps: WatchlistCycleDeps,
+    states: dict[str, Any],
+    ledger: PortfolioLedger,
+    engine: LiveSignalEngine,
+    runtime: Any,
+    ticker: str,
+) -> bool:
+    """Cancel a resting BUY before liquidating so it cannot fill after the sell."""
+    odno = runtime.open_order_id
+    qty = int(runtime.open_order_qty or 0)
+    if not odno or qty <= 0 or not hasattr(client, "cancel_overseas_order"):
+        print(f"[EMERGENCY] {ticker} pending BUY has no cancellable odno — waiting")
+        return False
+    try:
+        client.cancel_overseas_order(ticker, odno, qty)
+    except Exception as exc:
+        print(f"[EMERGENCY] {ticker} cancel of BUY odno={odno} failed: {exc}")
+        return False
+    clear_open_order(runtime)
+    states[ticker] = engine.dump_state(runtime)
+    save_persisted_states(states)
+    deps.trade_log.append(
+        ticker=ticker,
+        signal="BUY",
+        qty=0,
+        order_price=None,
+        fill_price=None,
+        status="CANCELLED",
+        reason=f"emergency_liquidate cancel odno={odno}",
+        cash_after=ledger.available_cash_usd,
+        held_qty=int(runtime.held_quantity or 0),
+    )
+    print(f"[EMERGENCY] {ticker} working BUY odno={odno} cancelled")
+    return True
 
 
 def run_watchlist_cycle(

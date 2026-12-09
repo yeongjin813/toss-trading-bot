@@ -118,6 +118,7 @@ def clear_open_order(runtime: PositionState) -> None:
     runtime.open_order_price = None
     runtime.open_order_submitted_at = None
     runtime.open_order_filled_qty = 0
+    runtime.open_order_base_qty = 0
 
 
 def assign_open_order(
@@ -136,6 +137,7 @@ def assign_open_order(
     runtime.open_order_price = price
     runtime.open_order_submitted_at = submitted_at
     runtime.open_order_filled_qty = 0
+    runtime.open_order_base_qty = int(runtime.held_quantity or 0)
 
 
 def ny_today_yyyymmdd(now: datetime | None = None) -> str:
@@ -430,6 +432,50 @@ def order_still_open(
     return False
 
 
+def _kis_side_code(side: str) -> str:
+    return "02" if side.upper() in {"BUY", "SCALE_IN_BUY"} else "01"
+
+
+def find_open_broker_order(
+    rows: list[dict[str, Any]],
+    *,
+    ticker: str,
+    side: str,
+) -> dict[str, Any] | None:
+    """Return the first unfilled broker order for ticker/side as {odno, qty, price}."""
+    want_side = _kis_side_code(side)
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        row_ticker = str(row.get("pdno") or row.get("PDNO") or "").strip().upper()
+        if row_ticker != ticker.upper():
+            continue
+        row_side = str(row.get("sll_buy_dvsn_cd") or row.get("SLL_BUY_DVSN_CD") or "").strip()
+        if row_side and row_side != want_side:
+            continue
+        nccs = _parse_int(row.get("nccs_qty") or row.get("NCCS_QTY"))
+        if nccs <= 0:
+            continue
+        odno = str(row.get("odno") or row.get("ODNO") or "").strip()
+        if not odno:
+            continue
+        return {
+            "odno": odno,
+            "qty": nccs,
+            "price": _parse_float(row.get("ft_ord_unpr3") or row.get("FT_ORD_UNPR3")),
+        }
+    return None
+
+
+def retry_already_landed(side: str, held_qty_at_submit: int, broker_qty: int) -> bool:
+    """True when broker holdings moved in the order's direction since the failed submit."""
+    if held_qty_at_submit < 0:
+        return False
+    if side.upper() in {"BUY", "SCALE_IN_BUY"}:
+        return broker_qty > held_qty_at_submit
+    return broker_qty < held_qty_at_submit
+
+
 def pending_order_age_minutes(runtime: PositionState, now: datetime | None = None) -> float:
     submitted = runtime.open_order_submitted_at
     if not submitted:
@@ -557,6 +603,23 @@ class OrderFillMonitor:
         odno = runtime.open_order_id or ""
         today = ny_today_yyyymmdd()
         fill_price = float(runtime.open_order_price or 0.0)
+
+        if side == "SCALE_IN_BUY":
+            base = self._scale_in_base(runtime)
+            added = max(broker_qty - base, 0)
+            if added <= 0:
+                return False
+            return self._apply_scale_in_fill(
+                engine,
+                ticker,
+                runtime,
+                filled_qty=added,
+                still_open=order_qty > 0 and added < order_qty,
+                fill_price=fill_price,
+                cash_after=cash_after,
+                current_bar_date=current_bar_date or today,
+                reason=f"broker_fallback ccnl/nccs_error={inquiry_error} odno={odno}",
+            )
 
         if side == "BUY":
             if broker_qty <= 0:
@@ -779,6 +842,19 @@ class OrderFillMonitor:
             )
             return False
 
+        if side == "SCALE_IN_BUY":
+            return self._apply_scale_in_fill(
+                engine,
+                ticker,
+                runtime,
+                filled_qty=filled_qty,
+                still_open=still_open and filled_qty < order_qty,
+                fill_price=fill_price,
+                cash_after=cash_after,
+                current_bar_date=current_bar_date or today,
+                reason=f"odno={odno}",
+            )
+
         if side == "BUY":
             runtime.held_quantity = max(broker_qty, filled_qty)
             runtime.in_position = runtime.held_quantity > 0
@@ -906,6 +982,76 @@ class OrderFillMonitor:
             return True
 
         return False
+
+    @staticmethod
+    def _scale_in_base(runtime: PositionState) -> int:
+        base = int(runtime.open_order_base_qty or 0)
+        return base if base > 0 else int(runtime.held_quantity or 0)
+
+    def _apply_scale_in_fill(
+        self,
+        engine: Any,
+        ticker: str,
+        runtime: PositionState,
+        *,
+        filled_qty: int,
+        still_open: bool,
+        fill_price: float,
+        cash_after: float | None,
+        current_bar_date: str,
+        reason: str,
+    ) -> bool:
+        """Scale-in adds to an existing position: held = base + filled, never reset entry state."""
+        base = self._scale_in_base(runtime)
+        order_qty = int(runtime.open_order_qty or 0)
+        order_price = runtime.open_order_price
+        price = float(fill_price or order_price or 0.0)
+        runtime.open_order_filled_qty = filled_qty
+
+        if still_open:
+            runtime.held_quantity = base + filled_qty
+            runtime.in_position = runtime.held_quantity > 0
+            self.trade_log.append(
+                ticker=ticker,
+                signal="SCALE_IN_BUY",
+                qty=filled_qty,
+                order_price=runtime.open_order_price,
+                fill_price=fill_price or None,
+                status="PARTIAL",
+                reason=f"{reason} filled {filled_qty}/{order_qty}",
+                cash_after=cash_after,
+                held_qty=runtime.held_quantity,
+            )
+            print(f"[FILL/PARTIAL] {ticker} SCALE_IN_BUY {filled_qty}/{order_qty}")
+            self._notify_fill(ticker, "BUY", filled_qty, price, "PARTIAL")
+            return False
+
+        runtime.held_quantity = base
+        engine.apply_post_order_transition(
+            runtime,
+            signal="SCALE_IN_BUY",
+            filled_quantity=filled_qty,
+            current_bar_date=current_bar_date,
+            allow_crossover=True,
+        )
+        clear_open_order(runtime)
+        self.trade_log.append(
+            ticker=ticker,
+            signal="SCALE_IN_BUY",
+            qty=filled_qty,
+            order_price=order_price,
+            fill_price=fill_price or None,
+            status="FILLED",
+            reason=reason,
+            cash_after=cash_after,
+            held_qty=runtime.held_quantity,
+        )
+        print(
+            f"[FILL/COMPLETE] {ticker} SCALE_IN_BUY +{filled_qty} "
+            f"held_qty={runtime.held_quantity}"
+        )
+        self._notify_fill(ticker, "BUY", filled_qty, price, "FILLED")
+        return True
 
     def _try_cancel_open_order(
         self,

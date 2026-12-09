@@ -34,6 +34,8 @@ class PendingOrderRetry:
     next_retry_at: str = ""
     last_error: str = ""
     created_at: str = field(default_factory=lambda: datetime.now().isoformat(timespec="seconds"))
+    # -1 = unknown (pre-upgrade queue rows); disables the landed-check.
+    held_qty_at_submit: int = -1
 
     @classmethod
     def from_dict(cls, payload: dict[str, Any]) -> PendingOrderRetry:
@@ -48,6 +50,7 @@ class PendingOrderRetry:
             next_retry_at=str(payload.get("next_retry_at", "")),
             last_error=str(payload.get("last_error", "")),
             created_at=str(payload.get("created_at", "")),
+            held_qty_at_submit=int(payload.get("held_qty_at_submit", -1)),
         )
 
     def to_dict(self) -> dict[str, Any]:

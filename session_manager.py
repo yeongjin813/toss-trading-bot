@@ -589,14 +589,19 @@ class PortfolioReconciliationEngine:
                         f"broker={broker_qty} delta={delta:+d} - overriding local ledger"
                     )
                     ticker_state["held_quantity"] = broker_qty
+                    pending_side = str(ticker_state.get("open_order_side") or "BUY").upper()
                     if (
                         ticker_state.get("pending_order")
                         and delta > 0
-                        and str(ticker_state.get("open_order_side") or "BUY").upper()
-                        == "BUY"
+                        and pending_side in {"BUY", "SCALE_IN_BUY"}
                     ):
                         order_qty = int(ticker_state.get("open_order_qty") or 0)
-                        if order_qty <= 0 or broker_qty >= order_qty:
+                        base_qty = (
+                            int(ticker_state.get("open_order_base_qty") or local_qty)
+                            if pending_side == "SCALE_IN_BUY"
+                            else 0
+                        )
+                        if order_qty <= 0 or broker_qty >= base_qty + order_qty:
                             runtime = PositionState.from_dict(ticker_state)
                             runtime.held_quantity = broker_qty
                             runtime.in_position = broker_qty > 0

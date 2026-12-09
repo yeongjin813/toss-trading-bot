@@ -59,3 +59,13 @@ def is_retryable_request_error(exc: BaseException) -> bool:
     if response is not None and getattr(response, "status_code", 0) >= 500:
         return True
     return False
+
+
+def request_may_have_reached_server(exc: BaseException) -> bool:
+    """
+    False only when the request provably never left (connect timeout).
+
+    Read timeouts, resets, and 5xx are ambiguous for POSTs: the broker may
+    have accepted the order even though no response arrived.
+    """
+    return not isinstance(exc, requests.ConnectTimeout)

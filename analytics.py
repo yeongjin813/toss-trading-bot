@@ -108,6 +108,7 @@ class PositionState:
     open_order_price: float | None = None
     open_order_submitted_at: str | None = None
     open_order_filled_qty: int = 0
+    open_order_base_qty: int = 0
     session_low: float | None = None
     highest_price_achieved: float | None = None
     current_atr: float | None = None

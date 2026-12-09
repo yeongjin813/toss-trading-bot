@@ -72,8 +72,10 @@ from execution_engine import (
     assign_open_order,
     block_new_buy_rth_window,
     extract_order_odno,
+    find_open_broker_order,
     limit_buffer_bps_for_ticker,
     limit_order_price,
+    retry_already_landed,
 )
 from session_manager import (
     LiveExecutionGatekeeper,
@@ -82,6 +84,7 @@ from session_manager import (
     RegularHoursGate,
     align_deployable_cash,
     holdings_notional_usd,
+    resolve_broker_holdings,
     summarize_overseas_present_balance,
     unrealized_pnl_usd,
 )
@@ -92,7 +95,12 @@ from telegram_notifier import (
     send_system_alert,
     send_trade_report,
 )
-from kis_http import is_retryable_request_error, kis_request, last_api_response_ms
+from kis_http import (
+    is_retryable_request_error,
+    kis_request,
+    last_api_response_ms,
+    request_may_have_reached_server,
+)
 from order_retry_queue import OrderRetryQueue, PendingOrderRetry
 from market_data_cache import MarketDataCache
 from momentum_ranker import (
@@ -126,6 +134,8 @@ from operational_safety import (
     check_order_placement_allowed,
     describe_active_switches,
     emergency_liquidate_misconfigured,
+    last_reconcile_failed,
+    record_reconcile_result,
     validate_live_account_requirements,
 )
 from heartbeat import (
@@ -1234,6 +1244,29 @@ def execute_broker_order(
     return {"rt_cd": "0", "skipped": True}
 
 
+def _find_order_after_ambiguous_submit(
+    client: KISApiClient,
+    *,
+    ticker: str,
+    side: str,
+    ovrs_excg_cd: str,
+) -> dict[str, Any] | None:
+    """Return a synthetic accepted payload when the order is resting at the broker."""
+    try:
+        rows = client.fetch_overseas_open_orders(ovrs_excg_cd=ovrs_excg_cd)
+    except Exception as exc:  # noqa: BLE001 — lookup failure must not trigger a resubmit
+        print(f"[ORDER/RECOVER] {ticker} open-order lookup failed: {exc}")
+        return None
+    found = find_open_broker_order(rows, ticker=ticker, side=side)
+    if not found:
+        return None
+    print(
+        f"[ORDER/RECOVER] {ticker} {side} found at broker odno={found['odno']} "
+        "after ambiguous submit error — not resubmitting"
+    )
+    return {"rt_cd": "0", "recovered": True, "output": {"ODNO": found["odno"]}}
+
+
 def _place_order_with_retries(
     client: KISApiClient,
     *,
@@ -1256,6 +1289,15 @@ def _place_order_with_retries(
         except (RuntimeError, requests.RequestException) as exc:
             last_exc = exc
             if not is_retryable_request_error(exc) or attempt >= KIS_ORDER_MAX_RETRIES - 1:
+                raise
+            if request_may_have_reached_server(exc):
+                recovered = _find_order_after_ambiguous_submit(
+                    client, ticker=ticker, side=side, ovrs_excg_cd=ovrs_excg_cd
+                )
+                if recovered is not None:
+                    return recovered
+                # Order may have filled instantly; the retry queue re-checks
+                # broker holdings against the pre-submit qty before resubmitting.
                 raise
             wait_seconds = KIS_ORDER_RETRY_BACKOFF_SECONDS * (2**attempt)
             print(
@@ -1280,9 +1322,11 @@ def _finalize_order_acceptance(
     engine: LiveSignalEngine,
     states: dict[str, Any],
     ledger: PortfolioLedger,
+    reason_prefix: str = "",
 ) -> None:
     odno = extract_order_odno(order_payload)
     side = _broker_side_for_signal(signal)
+    tracked_side = signal if signal in {"PARTIAL_SELL", "SCALE_IN_BUY"} else side
     buffer_bps = limit_buffer_bps_for_ticker(ticker, EXECUTION_SETTINGS)
     order_price = (
         limit_order_price(side, reference_price, buffer_bps)
@@ -1294,17 +1338,18 @@ def _finalize_order_acceptance(
         assign_open_order(
             runtime,
             odno=odno,
-            side=signal if signal in {"PARTIAL_SELL", "SCALE_IN_BUY"} else side,
+            side=tracked_side,
             qty=execution_qty,
             price=order_price,
             submitted_at=submitted_at,
         )
     else:
         runtime.pending_order = True
-        runtime.open_order_side = side
+        runtime.open_order_side = tracked_side
         runtime.open_order_qty = execution_qty
         runtime.open_order_price = order_price
         runtime.open_order_submitted_at = submitted_at
+        runtime.open_order_base_qty = int(runtime.held_quantity or 0)
         print(f"[ORDER/WARN] {ticker} accepted without odno — fill poll via ccnl/broker")
 
     runtime.last_failed_order_key = None
@@ -1317,13 +1362,41 @@ def _finalize_order_acceptance(
         order_price=order_price or None,
         fill_price=None,
         status="ACCEPTED",
-        reason=f"odno={odno or 'unknown'}",
+        reason=f"{reason_prefix}odno={odno or 'unknown'}",
         cash_after=ledger.available_cash_usd,
         held_qty=int(runtime.held_quantity or 0),
     )
     print(
         f"  -> Order accepted (rt_cd=0). Awaiting fill confirmation for {ticker}: "
         f"odno={odno or 'unknown'}, side={side}, qty={execution_qty}"
+    )
+
+
+def register_accepted_order(
+    *,
+    ticker: str,
+    signal: str,
+    qty: int,
+    reference_price: float,
+    payload: dict[str, Any],
+    states: dict[str, Any],
+    ledger: PortfolioLedger,
+    reason_prefix: str = "",
+) -> None:
+    """Track an order placed outside process_ticker so fill polling owns its state."""
+    engine = LiveSignalEngine(ticker)
+    runtime = engine.load_state(states.get(ticker, {}))
+    _finalize_order_acceptance(
+        ticker=ticker,
+        signal=signal,
+        execution_qty=qty,
+        reference_price=reference_price,
+        order_payload=payload,
+        runtime=runtime,
+        engine=engine,
+        states=states,
+        ledger=ledger,
+        reason_prefix=reason_prefix,
     )
 
 
@@ -1457,6 +1530,7 @@ def dispatch_order_with_state_machine(
                     fail_key=fail_key,
                     current_bar_date=current_bar_date,
                     last_error=str(exc),
+                    held_qty_at_submit=int(runtime.held_quantity or 0),
                 )
             )
         return "HOLD"
@@ -1674,7 +1748,7 @@ def _should_run_session_reconciliation(states: dict[str, Any], now: datetime) ->
         return False
     portfolio_meta = states.get("_portfolio", {})
     today = now.strftime("%Y-%m-%d")
-    if portfolio_meta.get("last_reconcile_session_date") == today:
+    if portfolio_meta.get("last_reconcile_session_date") == today and not last_reconcile_failed():
         return False
     last_attempt = portfolio_meta.get("last_reconcile_attempt_at")
     if last_attempt:
@@ -1720,6 +1794,10 @@ def run_session_reconciliation(
         capital_at_risk=CAPITAL_AT_RISK,
         mark_prices=mark_prices,
     )
+    was_failing = last_reconcile_failed()
+    record_reconcile_result(report.reconciled, report.error)
+    if was_failing and report.reconciled:
+        _dispatch_system_alert("INFO", "Broker reconciliation recovered — new BUYs re-enabled")
     if not report.reconciled and report.error:
         level = (
             "WARNING"
@@ -1729,7 +1807,8 @@ def run_session_reconciliation(
         )
         _dispatch_system_alert(
             level,
-            f"Broker reconciliation failed: {report.error}",
+            f"Broker reconciliation failed: {report.error} — new BUYs paused "
+            "until the next successful reconcile",
         )
     if report.reconciled and is_us_regular_market_hours(now):
         states.setdefault("_portfolio", {})["last_reconcile_session_date"] = now.strftime(
@@ -2104,6 +2183,57 @@ def process_ticker(
     return final_signal
 
 
+def _recover_lost_submission(
+    client: KISApiClient,
+    item: PendingOrderRetry,
+    runtime: PositionState,
+    engine: LiveSignalEngine,
+    states: dict[str, Any],
+) -> str | None:
+    """
+    Detect a prior submit that KIS accepted but whose response was lost.
+
+    Returns a reason when the retry must not resubmit. Broker lookup errors
+    propagate so the queue counts an attempt instead of resubmitting blind.
+    """
+    ovrs_excg_cd = MARKET_META[item.ticker]["ovrs_excg_cd"]
+    open_rows = client.fetch_overseas_open_orders(ovrs_excg_cd=ovrs_excg_cd)
+    side = _broker_side_for_signal(item.signal)
+    found = find_open_broker_order(open_rows, ticker=item.ticker, side=side)
+    if found:
+        assign_open_order(
+            runtime,
+            odno=found["odno"],
+            side=item.signal if item.signal in {"PARTIAL_SELL", "SCALE_IN_BUY"} else side,
+            qty=int(found["qty"]),
+            price=float(found["price"] or item.reference_price),
+            submitted_at=datetime.now().isoformat(timespec="seconds"),
+        )
+        states[item.ticker] = engine.dump_state(runtime)
+        save_persisted_states(states)
+        print(
+            f"[ORDER/QUEUE] {item.ticker} {side} already open at broker "
+            f"odno={found['odno']} — adopted, not resubmitted"
+        )
+        return f"adopted_open_order odno={found['odno']}"
+
+    payload = client.fetch_overseas_present_balance(natn_cd="840")
+    broker_qty = int(resolve_broker_holdings(client, [item.ticker], payload).get(item.ticker, 0))
+    if retry_already_landed(side, item.held_qty_at_submit, broker_qty):
+        print(
+            f"[ORDER/QUEUE] {item.ticker} {side} broker qty "
+            f"{item.held_qty_at_submit}->{broker_qty} — prior submit filled, not resubmitted"
+        )
+        _dispatch_system_alert(
+            "WARNING",
+            f"{item.ticker} {side} retry skipped: broker qty moved "
+            f"{item.held_qty_at_submit}->{broker_qty} after a failed submit "
+            "(response lost). Reconcile will align local state.",
+        )
+        return "prior_submit_filled"
+    return None
+
+
 def process_order_retry_queue(
     client: KISApiClient,
     states: dict[str, Any],
@@ -2114,6 +2244,13 @@ def process_order_retry_queue(
     def _executor(item: PendingOrderRetry) -> dict[str, Any]:
         engine = LiveSignalEngine(item.ticker)
         runtime = engine.load_state(states.get(item.ticker, {}))
+        if runtime.pending_order:
+            print(f"[ORDER/QUEUE] {item.ticker} order already in flight — retry dropped")
+            return {"rt_cd": "0", "skipped": True, "reason": "pending_order"}
+        if not is_dry_run_mode():
+            adopted = _recover_lost_submission(client, item, runtime, engine, states)
+            if adopted:
+                return {"rt_cd": "0", "skipped": True, "reason": adopted}
         payload = execute_broker_order(
             client,
             item.ticker,
@@ -2161,6 +2298,7 @@ def _build_cycle_deps() -> WatchlistCycleDeps:
         watchlist_mark_prices=_watchlist_mark_prices,
         estimate_portfolio_equity=_estimate_portfolio_equity,
         execute_broker_order=execute_broker_order,
+        register_accepted_order=register_accepted_order,
         dispatch_system_alert=_dispatch_system_alert,
         is_auth_failure=_is_auth_failure,
         telegram_enabled=_telegram_enabled,
